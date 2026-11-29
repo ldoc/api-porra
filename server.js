@@ -40,6 +40,26 @@ const liveNoSinceLimiter = rateLimiter({ windowMs: 60 * 1000, max: 30, keyFn: cl
 let liveVersionCache = { key: null, version: null, at: 0 };
 let liveBodyCache = { source: null, version: null, since: null, etag: null };
 
+// Caché del documento GameConfig (faseJuego, maintenance, guestEditing...).
+// Un PUT /api/predictions llegaba a leer el mismo doc 4 veces desde Atlas;
+// con TTL corto el resto de instancias (serverless) convergen en <5s.
+// Los PUT /api/admin/* llaman a resetGameConfigCache() para invalidarla al instante.
+let gameConfigCache = { config: null, at: 0 };
+const GAME_CONFIG_TTL_MS = 5000;
+
+function resetGameConfigCache() {
+  gameConfigCache = { config: null, at: 0 };
+}
+
+async function getGameConfigCached() {
+  if (gameConfigCache.at && Date.now() - gameConfigCache.at < GAME_CONFIG_TTL_MS) {
+    return gameConfigCache.config;
+  }
+  const config = await GameConfig.findById('gameConfig').lean();
+  gameConfigCache = { config, at: Date.now() };
+  return config;
+}
+
 async function currentLiveVersion(sourceFilter) {
   const key = JSON.stringify(sourceFilter);
   if (liveVersionCache.key === key && Date.now() - liveVersionCache.at < 2000) {
@@ -56,7 +76,7 @@ async function currentLiveVersion(sourceFilter) {
 
 async function getFaseJuego() {
   try {
-    const config = await GameConfig.findById('gameConfig');
+    const config = await getGameConfigCached();
     return config?.faseJuego || 'FASE_PRETEMPORADA';
   } catch (error) {
     console.error('Error obteniendo fase del juego:', error);
@@ -66,7 +86,7 @@ async function getFaseJuego() {
 
 async function getGuestEditingEnabled() {
   try {
-    const config = await GameConfig.findById('gameConfig');
+    const config = await getGameConfigCached();
     return guestEditingEnabled(config);
   } catch (error) {
     console.error('Error obteniendo guestEditing:', error);
@@ -258,7 +278,7 @@ async function handleRequest(req, res) {
       maintenancePathsAllowlist.includes(reqUrl.pathname) ||
       reqUrl.pathname === '/api/admin/maintenance';
     if (!isMaintenanceBypassPath && reqUrl.pathname.startsWith('/api/')) {
-      const maintenanceConfig = await GameConfig.findById('gameConfig');
+      const maintenanceConfig = await getGameConfigCached();
       if (maintenanceConfig?.maintenance?.enabled) {
         const admin = await verifyAdmin(req);
         if (!admin) {
@@ -379,7 +399,7 @@ async function handleRequest(req, res) {
   // Endpoint: Configuración del torneo (MongoDB)
   if (reqUrl.pathname === '/api/config' && req.method === 'GET') {
     try {
-      const config = await GameConfig.findById('gameConfig');
+      const config = await getGameConfigCached();
       
       if (!config) {
         sendJson(req, res, 200, {
@@ -442,6 +462,7 @@ async function handleRequest(req, res) {
         { $set: { faseJuego, updatedBy: admin.username, updatedAt: new Date() } },
         { new: true, upsert: true }
       );
+      resetGameConfigCache();
       sendJson(req, res, 200, {
         ok: true,
         faseJuego: config.faseJuego,
@@ -486,6 +507,7 @@ async function handleRequest(req, res) {
         { $set: updateData },
         { new: true, upsert: true }
       );
+      resetGameConfigCache();
       sendJson(req, res, 200, {
         ok: true,
         config: {
@@ -528,6 +550,7 @@ async function handleRequest(req, res) {
         { $set: { fasesFechas: valid.fasesFechas, updatedBy: admin.username, updatedAt: new Date() } },
         { new: true, upsert: true }
       );
+      resetGameConfigCache();
       sendJson(req, res, 200, {
         ok: true,
         fasesFechas: config.fasesFechas,
@@ -564,6 +587,7 @@ async function handleRequest(req, res) {
         { $set: { maintenance: { enabled, message }, updatedBy: admin.username, updatedAt: new Date() } },
         { new: true, upsert: true }
       );
+      resetGameConfigCache();
       sendJson(req, res, 200, {
         ok: true,
         maintenance: config.maintenance,
@@ -600,6 +624,7 @@ async function handleRequest(req, res) {
         { $set: { 'guestEditing.enabled': body.enabled, updatedBy: admin.username, updatedAt: new Date() } },
         { new: true, upsert: true }
       );
+      resetGameConfigCache();
       sendJson(req, res, 200, {
         ok: true,
         guestEditingEnabled: config.guestEditing?.enabled !== false,
@@ -1044,7 +1069,7 @@ async function handleRequest(req, res) {
       return;
     }
     const predictions = user.predictions || {};
-    const gameConfig = await GameConfig.findById('gameConfig');
+    const gameConfig = await getGameConfigCached();
     const totalMatches = gameConfig?.tournament?.totalMatches || 144;
     const ligaMatchIds = getLigaMatchIds();
     let filledCount = 0;
