@@ -19,6 +19,7 @@ import { validateMessage } from './api/messageValidation.js';
 import { computeWeakEtag, etagMatches } from './api/etag.js';
 import { parseSinceParam } from './api/matchStatsFilter.js';
 import { calculateUserStandings, getLigaMatchIds, getMatchFaseMap } from './api/standings.js';
+import { validatePredictionsObject, isFilledPrediction } from './api/predictionValidation.js';
 import { guestReadFilter, canSeeGuests, bypassesGameLocks, guestEditingEnabled } from './api/guest.js';
 import { getLiveRefreshSecs, buildLiveResponse, liveEventsVersion, shouldReturn304, buildLiveHealth } from './api/live.js';
 import { loadLiveEventsPage, resolveLiveEventsRequest } from './api/liveEventsEndpoint.js';
@@ -231,7 +232,7 @@ if (isInsecureProductionSecret(process.env.NODE_ENV, JWT_SECRET)) {
 
 await connectDB();
 
-const server = http.createServer(async (req, res) => {
+async function handleRequest(req, res) {
   const reqUrl = new URL(req.url, `http://${req.headers.host}`);
 
   setCorsHeaders(req, res);
@@ -879,14 +880,23 @@ const server = http.createServer(async (req, res) => {
       sendJson(req, res, 400, { ok: false, error: 'Parámetro username requerido' });
       return;
     }
-    // Privacidad pre-temporada: solo el propio usuario puede ver sus predicciones
+    const targetUsername = String(username).toLowerCase();
+    const isSelf = auth.ok && auth.username === targetUsername;
+    // Privacidad pre-temporada: solo el propio usuario puede ver sus predicciones.
+    // En fases PRE (edición de eliminatorias), la fase oculta se filtra para otros
+    // usuarios, igual que en GET /api/predictions/all.
     const fase = await getFaseJuego();
     const isPublic = fase !== 'FASE_PRETEMPORADA';
-    if (!isPublic && (!auth.ok || auth.username !== username)) {
+    const hiddenFase = getHiddenFaseForOthers(fase);
+    if ((!isPublic || hiddenFase) && !auth.ok) {
+      sendJson(req, res, 401, { ok: false, error: 'Autenticación requerida durante la fase de edición' });
+      return;
+    }
+    if (!isPublic && !isSelf) {
       sendJson(req, res, 403, { ok: false, error: 'Solo puedes ver tus propios pronosticos' });
       return;
     }
-    const user = await User.findOne({ username: username.toLowerCase() });
+    const user = await User.findOne({ username: targetUsername });
     if (!user) {
       sendJson(req, res, 404, { ok: false, error: 'Usuario no encontrado' });
       return;
@@ -896,7 +906,20 @@ const server = http.createServer(async (req, res) => {
       sendJson(req, res, 404, { ok: false, error: 'Usuario no encontrado' });
       return;
     }
-    sendJson(req, res, 200, { ok: true, predictions: user.predictions || {} });
+    let userPredictions = user.predictions || {};
+    if (hiddenFase && !isSelf) {
+      const matchFaseMap = getMatchFaseMap();
+      if (Object.keys(matchFaseMap).length > 0) {
+        const filtered = {};
+        for (const [eventId, pred] of Object.entries(user.predictions || {})) {
+          if (matchFaseMap[eventId] !== hiddenFase) {
+            filtered[eventId] = pred;
+          }
+        }
+        userPredictions = filtered;
+      }
+    }
+    sendJsonPrivate(req, res, 200, { ok: true, predictions: userPredictions });
     return;
   }
 
@@ -922,6 +945,15 @@ const server = http.createServer(async (req, res) => {
     }
     if (!body.predictions) {
       sendJson(req, res, 400, { ok: false, error: 'Body inválido, se requiere predictions' });
+      return;
+    }
+    // Validación de esquema: claves = ids de partidos del calendario,
+    // home/away enteros 0-20 o null. Evita persistir JSON arbitrario.
+    const matchFaseMap = getMatchFaseMap();
+    const validEventIds = Object.keys(matchFaseMap).length > 0 ? new Set(Object.keys(matchFaseMap)) : null;
+    const predictionsCheck = validatePredictionsObject(body.predictions, validEventIds);
+    if (!predictionsCheck.ok) {
+      sendJson(req, res, 400, { ok: false, error: predictionsCheck.error });
       return;
     }
     const user = await User.findOne({ username: auth.username });
@@ -956,9 +988,7 @@ const server = http.createServer(async (req, res) => {
 
     // Solo validar si no es fase pretemporada (en pretemporada se guardan predicciones de liga)
     if (!guestBypass && fase !== 'FASE_PRETEMPORADA') {
-      const matchFaseMap = getMatchFaseMap();
-
-      if (Object.keys(matchFaseMap).length > 0) {
+      if (validEventIds) {
         const existingPredictions = user.predictions || {};
 
         for (const [eventId, pred] of Object.entries(body.predictions)) {
@@ -980,7 +1010,10 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    user.predictions = body.predictions;
+    // Merge con las predicciones existentes: el reemplazo completo borraría
+    // las fases que el body omita (incluidas confirmadas) — el cliente envía
+    // null para vaciar un partido, nunca omite claves.
+    user.predictions = { ...(user.predictions || {}), ...body.predictions };
     await user.save();
     sendJson(req, res, 200, { ok: true });
     return;
@@ -1017,8 +1050,7 @@ const server = http.createServer(async (req, res) => {
     let filledCount = 0;
     for (const matchId of Object.keys(predictions)) {
       if (!ligaMatchIds.has(String(matchId))) continue;
-      const p = predictions[matchId];
-      if (p && typeof p.home === 'number' && typeof p.away === 'number') {
+      if (isFilledPrediction(predictions[matchId])) {
         filledCount++;
       }
     }
@@ -1534,6 +1566,26 @@ const server = http.createServer(async (req, res) => {
     },
     timestamp: new Date().toISOString()
   });
+}
+
+// Envoltura global de errores: ninguna excepción no controlada debe dejar
+// la petición colgada (en serverless unhandledRejection no mata un proceso
+// de larga duración, pero sí deja la invocación sin respuesta).
+const server = http.createServer(async (req, res) => {
+  try {
+    await handleRequest(req, res);
+  } catch (error) {
+    console.error(`Error no controlado (${req.method} ${req.url}):`, error);
+    try {
+      if (!res.headersSent) {
+        sendJson(req, res, 500, { ok: false, error: 'Error interno del servidor' });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    } catch (e) {
+      // La respuesta ya se cerró por otro motivo; nada que hacer
+    }
+  }
 });
 
 server.listen(PORT, () => {

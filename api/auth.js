@@ -24,7 +24,8 @@ function verifyPassword(password, stored) {
 }
 
 export async function register(username, password, invitationCode, faseJuego) {
-  if (!username || !password || !invitationCode) {
+  if (typeof username !== 'string' || typeof password !== 'string' || typeof invitationCode !== 'string' ||
+      !username || !password || !invitationCode) {
     return { ok: false, error: 'Usuario, contraseña y código de invitación son obligatorios' };
   }
   const usernameCheck = validateUsername(username);
@@ -55,18 +56,35 @@ export async function register(username, password, invitationCode, faseJuego) {
     return { ok: false, error: 'El registro está cerrado. La competición ya ha comenzado.' };
   }
 
+  // Canje atómico del código: findOneAndUpdate garantiza que dos registros
+  // concurrentes con el mismo código no pasen ambos el check (TOCTOU).
+  const claimed = await Invitation.findOneAndUpdate(
+    { code: clave, usedBy: null },
+    { $set: { usedBy: username.toLowerCase() } },
+    { new: true }
+  );
+  if (!claimed) {
+    return { ok: false, error: 'Este código de invitación ya ha sido utilizado' };
+  }
+
   const passwordHash = hashPassword(password);
 
-  await User.create({
-    clave,
-    username: username.toLowerCase(),
-    passwordHash,
-    isGuest: isGuest(invitation),
-    createdAt: new Date()
-  });
-
-  invitation.usedBy = username.toLowerCase();
-  await invitation.save();
+  try {
+    await User.create({
+      clave,
+      username: username.toLowerCase(),
+      passwordHash,
+      isGuest: isGuest(invitation),
+      createdAt: new Date()
+    });
+  } catch (error) {
+    // Liberar el código si la creación del usuario falla (p. ej. clave única duplicada)
+    await Invitation.updateOne(
+      { code: clave, usedBy: username.toLowerCase() },
+      { $set: { usedBy: null } }
+    );
+    throw error;
+  }
 
   const token = jwt.sign(
     { username: username.toLowerCase() },
@@ -82,7 +100,7 @@ export async function register(username, password, invitationCode, faseJuego) {
 }
 
 export async function login(username, password) {
-  if (!username || !password) {
+  if (typeof username !== 'string' || typeof password !== 'string' || !username || !password) {
     return { ok: false, error: 'Usuario y contraseña son obligatorios' };
   }
 
@@ -233,7 +251,8 @@ export async function saveSquad(username, squad) {
 }
 
 export async function changePassword(username, currentPassword, newPassword) {
-  if (!username || !currentPassword || !newPassword) {
+  if (typeof username !== 'string' || typeof currentPassword !== 'string' || typeof newPassword !== 'string' ||
+      !username || !currentPassword || !newPassword) {
     return { ok: false, error: 'Usuario, contraseña actual y nueva contraseña son obligatorios' };
   }
 
