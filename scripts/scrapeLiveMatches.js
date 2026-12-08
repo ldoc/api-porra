@@ -15,7 +15,7 @@ import {
 } from './liveScraper.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const INTERVAL_MS = 30_000;
+const INTERVAL_MS = 60_000;
 const CALENDAR_REFRESH_MS = 10 * 60_000;
 const FANTASY_TTL_MS = 60_000;
 const ONCE = process.argv.includes('--once');

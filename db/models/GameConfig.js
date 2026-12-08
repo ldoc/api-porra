@@ -24,7 +24,7 @@ const gameConfigSchema = new mongoose.Schema({
   guestEditing: {
     enabled: { type: Boolean, default: true }
   },
-  liveRefreshSecs: { type: Number, default: 30 },
+  liveRefreshSecs: { type: Number, default: 60 },
   lastScrapeAt: { type: Date, default: null },
   lastScrapeOk: { type: Boolean, default: null },
   updatedBy: { type: String },

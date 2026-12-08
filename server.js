@@ -412,7 +412,7 @@ async function handleRequest(req, res) {
             fasesFechas: {},
             maintenance: { enabled: false, message: 'Web en mantenimiento. Volvemos pronto.' },
             guestEditingEnabled: true,
-            liveRefreshSecs: 30
+            liveRefreshSecs: 60
           }
         });
         return;
